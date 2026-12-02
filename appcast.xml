@@ -3,6 +3,15 @@
     <channel>
         <title>Jack</title>
         <item>
+            <title>3.6.0</title>
+            <pubDate>Wed, 02 Dec 2026 13:51:05 -0800</pubDate>
+            <link>https://github.com/jackarkcreator/jack</link>
+            <sparkle:version>75</sparkle:version>
+            <sparkle:shortVersionString>3.6.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/jackarkcreator/jack/releases/download/v3.6.0/Jack-mac-universal-v3.6.0.zip" length="4871958" type="application/octet-stream" sparkle:edSignature="0arwZbI5JT51R3goOnlOVyIbqP/1KgvjGKg151aR6Yggf6wn6yUGitTNHgEBXgGfdjjtbHnF9Rd3wpohAk8yCw=="/>
+        </item>
+        <item>
             <title>3.5.1</title>
             <pubDate>Wed, 11 Nov 2026 21:12:20 -0800</pubDate>
             <link>https://github.com/jackarkcreator/jack</link>
@@ -19,15 +28,6 @@
             <sparkle:shortVersionString>3.5.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
             <enclosure url="https://github.com/jackarkcreator/jack/releases/download/v3.5.0/Jack-mac-universal-v3.5.0.zip" length="4378247" type="application/octet-stream" sparkle:edSignature="+33apI0sDdyyTMykcgewYDoK8mZOAS8Rhx9GaOZkVRJIt/kmX5CCbzy3FAZ+i37vTqntzMsMLmv5wxC7JM2ABQ=="/>
-        </item>
-        <item>
-            <title>3.4.1</title>
-            <pubDate>Wed, 11 Nov 2026 16:48:36 -0800</pubDate>
-            <link>https://github.com/jackarkcreator/jack</link>
-            <sparkle:version>72</sparkle:version>
-            <sparkle:shortVersionString>3.4.1</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/jackarkcreator/jack/releases/download/v3.4.1/Jack-mac-universal-v3.4.1.zip" length="4252063" type="application/octet-stream" sparkle:edSignature="xxuSFQ4NqmP/VeS9HbqRAIcxU8fblcOuGs4u2MRTKyD4O6jauyJ6mvOPSh0l1idfUlnsdtgkcdugm4/EHtQKBA=="/>
         </item>
     </channel>
 </rss>
