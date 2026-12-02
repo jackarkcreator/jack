@@ -98,7 +98,7 @@ final class WordConvertCard: NSObject {
         }
         var scans = 0
         // A Word review printout's picture pages are not scans to read (it is rebuilt as a redline).
-        let review = doc.documentRef.map { MarkupPrintDetector.looksLikeMarkupPrint($0) } ?? false
+        let review = doc.documentRef.map { MarkupPrintDetector.looksLikeMarkupPrint($0, cancelled: { [weak self] in self?.isStopping ?? true }) } ?? false
         for i in 0..<doc.pageCount where !review {
             guard let p = doc.page(at: i) else { continue }
             let text = (p.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

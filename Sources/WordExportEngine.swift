@@ -161,7 +161,7 @@ enum WordExportEngine {
         // 0. A PDF printed from Word with "All Markup" showing is rebuilt as a real redline
         //    (tracked changes, comments). Anything doubtful falls through to the ordinary path
         //    below with the reason in the report; nothing half-written is ever left at `url`.
-        if options.rebuildMarkup, let cg = doc.documentRef, MarkupPrintDetector.looksLikeMarkupPrint(cg) {
+        if options.rebuildMarkup, let cg = doc.documentRef, MarkupPrintDetector.looksLikeMarkupPrint(cg, cancelled: cancelled) {
             do {
                 let r = try RedlineRebuildEngine.rebuild(doc, to: url, title: title,
                                                          options: RedlineRebuildEngine.Options(matchPages: options.matchPages),

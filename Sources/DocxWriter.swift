@@ -85,9 +85,13 @@ enum DocxWriter {
 
     // MARK: - Units and escaping
 
-    static func tw(_ pt: CGFloat) -> Int { Int((pt * 20).rounded()) }          // twentieths of a point
-    static func hp(_ pt: CGFloat) -> Int { Int((pt * 2).rounded()) }           // half-points
-    static func emu(_ pt: CGFloat) -> Int { Int((pt * 12700).rounded()) }
+    // Clamped: Int(x) traps on a non-finite or huge value, and these take sizes and positions
+    // read from PDFs. The limits are OOXML's (31,680,000 twips; 3,276 half-points is Word's
+    // 1,638 pt maximum; 27,273,042,316,900 EMU). Values inside them are unchanged.
+    static func clamped(_ v: CGFloat, _ lim: CGFloat) -> Int { v.isFinite ? Int(max(-lim, min(lim, v)).rounded()) : 0 }
+    static func tw(_ pt: CGFloat) -> Int { clamped(pt * 20, 31_680_000) }          // twentieths of a point
+    static func hp(_ pt: CGFloat) -> Int { clamped(pt * 2, 3_276) }                // half-points
+    static func emu(_ pt: CGFloat) -> Int { clamped(pt * 12700, 27_273_042_316_900) }
 
     static func esc(_ s: String) -> String {
         var o = ""
@@ -178,7 +182,7 @@ enum DocxWriter {
             s.underline = true
             // A no-break space is ~0.25 em wide in the common text faces.
             let em = (s.size ?? 11) * 0.25
-            let n = max(2, Int((width / em).rounded()))
+            let n = max(2, min(10_000, clamped(width / em, 10_000)))
             return "<w:r>\(rPr(s))<w:t xml:space=\"preserve\">\(String(repeating: "\u{00A0}", count: n))</w:t></w:r>"
         case .checkbox(let on):
             let glyph = on ? "\u{2612}" : "\u{2610}"

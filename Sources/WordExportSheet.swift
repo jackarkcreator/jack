@@ -54,6 +54,11 @@ extension DocumentWindowController {
         let optionViews: [NSView] = [layout, layoutHint, letterhead, mark, markHint, redline]
         sheet.addRow("Working", bar)
 
+        enum Phase { case options, working, done(URL), refused(String), failed }
+        var phase = Phase.options
+        var stop = false
+        let stopLock = NSLock()
+
         // How many pages are scans (cheap: text layer + page-sized image), off the main thread.
         DispatchQueue.global(qos: .userInitiated).async {
             let copy = PDFDocument(data: data)
@@ -67,6 +72,9 @@ extension DocumentWindowController {
             DispatchQueue.main.async { [weak sheet] in
                 guard let sheet else { return }
                 if review {
+                    // The probe can finish after Save was clicked: the options (this checkbox among
+                    // them) are hidden from then on, so only show it while the options are up.
+                    guard case .options = phase else { return }
                     // Picture pages of a review printout are not scans to read; say what it is.
                     found.stringValue = "\(total) page\(total == 1 ? "" : "s") \u{00B7} Word review printout"
                     redline.isHidden = false
@@ -97,10 +105,6 @@ extension DocumentWindowController {
             sheet?.layout()
         }
 
-        enum Phase { case options, working, done(URL), refused(String), failed }
-        var phase = Phase.options
-        var stop = false
-        let stopLock = NSLock()
 
         func showResult(_ url: URL, _ r: WordExportEngine.Report) {
             phase = .done(url)

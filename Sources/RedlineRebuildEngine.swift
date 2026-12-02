@@ -71,22 +71,29 @@ enum MarkupPrintDetector {
         return nil
     }
 
+    /// Wall-clock budget for the first look. It runs on every PDF that reaches Save as Word
+    /// (sheet open, Convert card, export), always off the main thread; the fixture's six pages
+    /// take about 0.1 s. Over budget, too many operators / forms / CMap codes, or cancelled:
+    /// "not a review printout", and the ordinary path runs.
+    static let budgetSeconds: TimeInterval = 3
+
     /// Cheap first look (first pages only). The engine confirms with the whole document and
     /// throws if the deeper signs (balloon labels or reviewer colours) are missing.
-    static func looksLikeMarkupPrint(_ doc: CGPDFDocument) -> Bool {
+    static func looksLikeMarkupPrint(_ doc: CGPDFDocument, cancelled: (() -> Bool)? = nil) -> Bool {
         let n = doc.numberOfPages
         guard n > 0 else { return false }
+        let ctx = RLContext(seconds: budgetSeconds, cancelled: cancelled)
         var signal = false
         for i in 1...min(6, n) {
-            guard let page = doc.page(at: i) else { return false }
-            let raw = RedlineScanner.scan(page)
+            guard let page = doc.page(at: i), let raw = try? RedlineScanner.scan(page, ctx) else { return false }
             guard let pane = pane(raw) else { if i <= 2 { return false } else { continue } }
-            // Review signs: a comment label in the pane, or a change bar left of the text.
+            // Review signs: a comment label in the pane ("Commented [AB1]:"), or text struck
+            // through in its own reviewer colour. A grey sidebar with a border line and a
+            // coloured underlined link is neither (change bars and underlines alone never count).
             if !signal {
                 let paneText = raw.glyphs.filter { ($0.x0 + $0.x1) / 2 >= pane.minX }.map { $0.t }.joined()
                 if paneText.range(of: "\\[\\p{Lu}{1,5}\\d+(R\\d+)?\\]:", options: .regularExpression) != nil { signal = true }
-                let left = raw.glyphs.filter { ($0.x0 + $0.x1) / 2 < pane.minX }.map { $0.x0 }.min() ?? 0
-                if raw.paints.contains(where: { $0.x1 < left && $0.x1 - $0.x0 < 1.5 && $0.y1 - $0.y0 > 3 && $0.x0 > pane.minX - raw.width * 0.75 }) { signal = true }
+                else if struckInOwnColour(raw, left: pane.minX) >= 3 { signal = true }
             }
             if i > 2 { if signal { return true } else { continue } }
             let s = pane.height / raw.height
@@ -99,6 +106,25 @@ enum MarkupPrintDetector {
             }
         }
         return signal
+    }
+
+    /// Chromatic body glyphs with a thin rule of the same colour through their middle band.
+    static func struckInOwnColour(_ raw: RLRawPage, left paneX: CGFloat) -> Int {
+        typealias E = RedlineRebuildEngine
+        let rules = raw.paints.filter { p in
+            let c = p.fill ? p.fc : p.sc
+            return p.x1 < paneX && p.y1 - p.y0 < 1.2 && p.x1 - p.x0 > 0.3 && E.chroma(c) > 0.25
+        }
+        guard !rules.isEmpty else { return 0 }
+        var n = 0
+        for g in raw.glyphs where (g.x0 + g.x1) / 2 < paneX && E.chroma(g.color) > 0.25 && !g.t.trimmingCharacters(in: .whitespaces).isEmpty {
+            let cx = (g.x0 + g.x1) / 2, h = g.oy - g.y0
+            if rules.contains(where: { r in
+                let ym = (r.y0 + r.y1) / 2
+                return r.x0 - 0.3 <= cx && cx <= r.x1 + 0.3 && g.oy - 0.85 * h < ym && ym < g.oy - 0.15 * h && E.near(r.fill ? r.fc : r.sc, g.color)
+            }) { n += 1; if n >= 3 { return n } }
+        }
+        return n
     }
 }
 
@@ -140,6 +166,7 @@ enum RedlineRebuildEngine {
         var size: CGFloat = 11
         var pitch: CGFloat = 12
         var labelX: CGFloat? = nil
+        var fills: [CGRect] = []         // fill-in rules on this line (form pages)
         var text: String { chars.map { $0.t }.joined() }
     }
 
@@ -163,15 +190,21 @@ enum RedlineRebuildEngine {
         var paras: [Para] = []
         var rules: [Rule] = []
         var hls: [Rule] = []
-        var bars: [CGRect] = []          // thin vertical rules: Word's change bars in the left margin
         var boxes: [(r: CGRect, fill: Int?, stroke: Int?)] = []   // balloon boxes, mapped
         var images: [CGRect] = []        // mapped
+        var verticals = 0                // thin vertical rules in the body: table grid evidence
+        var shading = 0                  // grey cell fills in the body: table evidence
+        var form = false                 // labels and fill-in lines: rebuilt as text with underlined tabs
         init(_ i: Int, _ r: RLRawPage) { index = i; raw = r }
         var W: CGFloat { raw.width }
         var H: CGFloat { raw.height }
     }
 
     struct Options { var matchPages = true }
+
+    /// Wall-clock budget for scanning every page of a review printout (the fixture's 40 pages
+    /// take well under a second); over it, the export falls back to the ordinary path.
+    static let scanBudgetSeconds: TimeInterval = 60
 
     // MARK: Entry
 
@@ -182,11 +215,16 @@ enum RedlineRebuildEngine {
         let n = cg.numberOfPages
         sum.pages = n
         var pages: [Page] = []
+        // One budget and font cache for the whole document (fonts are shared across pages).
+        let ctx = RLContext(seconds: scanBudgetSeconds, cancelled: cancelled)
         for i in 1...max(1, n) {
             progress?(i - 1, n)
             if cancelled?() == true { throw CancellationError() }
             guard let pg = cg.page(at: i) else { throw RedlineError("page \(i) could not be read") }
-            let p = Page(i - 1, RedlineScanner.scan(pg))
+            let p = Page(i - 1, try RedlineScanner.scan(pg, ctx))
+            // Text the scanner had to drop (a size past 2000 pt, a box off any page) is text this
+            // rebuild cannot place: the ordinary path handles the file instead.
+            if p.raw.dropped > 0 { throw RedlineError("page \(i) has text of an impossible size or position") }
             p.pane = MarkupPrintDetector.pane(p.raw)
             pages.append(p)
         }
@@ -195,7 +233,7 @@ enum RedlineRebuildEngine {
         // 1. Geometry: scale, top and horizontal origin per group of pages printed alike.
         try geometry(pages)
         // 2. Characters and marks in page points.
-        for p in pages { map(p) }
+        for p in pages { try map(p) }
         // 3. Page classes.
         for p in pages { classify(p, &sum) }
         let textPages = pages.filter { $0.kind == .text }
@@ -215,7 +253,7 @@ enum RedlineRebuildEngine {
         for p in textPages { p.lines = p.lines.filter { l in !p.footerLines.contains { $0 === l } && !(l.blank && (l.y < p.H * 0.15 || l.y > p.H * 0.88)) } }
         var sections = makeSections(pages)
         for sec in sections where sec.kind == .text {
-            for p in sec.pages { p.paras = paragraphs(p, right: p.W - sec.R) }
+            for p in sec.pages { p.paras = p.form ? formParas(p) : paragraphs(p, right: p.W - sec.R) }
         }
         if cancelled?() == true { throw CancellationError() }
         // 6. Comments: highlight ranges matched to balloons page by page.
@@ -237,14 +275,25 @@ enum RedlineRebuildEngine {
         sum.words = want.count
         sum.readback = RedlineValidator.inOrderRatio(want, got)
         guard sum.readback >= 0.999, got.count >= want.count else { throw RedlineError(String(format: "read-back %.1f%%", sum.readback * 100)) }
-        let tmp = url.deletingLastPathComponent().appendingPathComponent(".jack-redline-\(UUID().uuidString).docx")
+        // The temp file goes in the system's replacement folder for that volume (not the
+        // user's folder), and is removed on every path out of here, error or not.
+        let fm = FileManager.default
+        let scratch = try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                  appropriateFor: url.deletingLastPathComponent(), create: true)
+        let tmp = (scratch ?? url.deletingLastPathComponent()).appendingPathComponent(".jack-redline-\(UUID().uuidString).docx")
+        defer {
+            try? fm.removeItem(at: tmp)
+            if let scratch { try? fm.removeItem(at: scratch) }
+        }
         do { try DocxWriter.writeRedline(parts, to: tmp) } catch { throw RedlineError("the Word file could not be written") }
-        defer { try? FileManager.default.removeItem(at: tmp) }
         // Another reader must open it too (smoke test only; it does not know tracked changes).
         if RedlineValidator.opens(tmp) == false { throw RedlineError("the rebuilt file did not open") }
-        sum.bytes = (try? Data(contentsOf: tmp).count) ?? 0
-        if FileManager.default.fileExists(atPath: url.path) { try? FileManager.default.removeItem(at: url) }
-        do { try FileManager.default.moveItem(at: tmp, to: url) } catch { throw RedlineError("the Word file could not be saved") }
+        sum.bytes = (try? fm.attributesOfItem(atPath: tmp.path)[.size] as? Int) ?? 0
+        // Atomic: an existing file at `url` is swapped, never deleted first.
+        do {
+            if fm.fileExists(atPath: url.path) { _ = try fm.replaceItemAt(url, withItemAt: tmp) }
+            else { try fm.moveItem(at: tmp, to: url) }
+        } catch { throw RedlineError("the Word file could not be saved") }
         progress?(n, n)
         return sum
     }
@@ -366,7 +415,7 @@ enum RedlineRebuildEngine {
 
     // MARK: 2. Mapping
 
-    static func map(_ p: Page) {
+    static func map(_ p: Page) throws {
         guard let pane = p.pane else { return }
         let s = p.s, x0 = p.x0, y0 = p.y0
         func X(_ x: CGFloat) -> CGFloat { (x - x0) / s }
@@ -376,6 +425,12 @@ enum RedlineRebuildEngine {
         }
         let page = CGRect(x: 0, y: 0, width: p.W, height: p.H).insetBy(dx: -2, dy: -2)
         mapChars(p.bodySegs)
+        // Word sizes stop at 1638 pt; a glyph past that or far off the page is not a printout.
+        for sg in p.bodySegs { for c in sg.chars {
+            guard c.z > 0, c.z <= 1638, [c.x0, c.x1, c.top, c.oy].allSatisfy({ $0.isFinite && abs($0) <= 100_000 }) else {
+                throw RedlineError("page \(p.index + 1) has text of an impossible size or position")
+            }
+        } }
         p.bodySegs = p.bodySegs.filter { page.contains(CGPoint(x: $0.chars[0].x0, y: $0.chars[0].oy)) }
         let paneGlyphs = p.raw.glyphs.filter { ($0.x0 + $0.x1) / 2 >= pane.minX }
         let ps = sheetSegments(paneGlyphs)
@@ -397,7 +452,11 @@ enum RedlineRebuildEngine {
             let hSheet = d.y1 - d.y0, wSheet = d.x1 - d.x0
             if d.fill && hSheet > 5 && wSheet > 1 { p.hls.append(Rule(r: r, c: d.fc)) }
             else if hSheet < 1.2 && wSheet > 0.3 { p.rules.append(Rule(r: r, c: col)) }
-            else if wSheet < 1.5 && hSheet > 3 { p.bars.append(r) }
+            else if wSheet < 1.5 && hSheet > 3 { p.verticals += 1 }
+            if d.fill && hSheet > 5 && wSheet > 5 && chroma(d.fc) < 0.05 {
+                let (rr, _, _) = rgb(d.fc)
+                if rr < 0.97 { p.shading += 1 }
+            }
         }
         p.images = p.raw.images.filter { $0.minX < pane.minX }.map { CGRect(x: X($0.minX), y: Y($0.minY), width: $0.width / s, height: $0.height / s) }
         p.lines = visualLines(p.bodySegs)
@@ -445,7 +504,118 @@ enum RedlineRebuildEngine {
         }.count
         let clipsPerRow = Double(p.raw.clips) / Double(rows.count)
         // A table cell is clipped on its own: Word prints a table with a clip per cell, body text with one per page.
-        if Double(tabular) / Double(rows.count) > 0.45 || (clipsPerRow > 2.5 && p.raw.clips >= 30) { p.kind = .table } else { p.kind = .text }
+        if Double(tabular) / Double(rows.count) > 0.45 || (clipsPerRow > 2.5 && p.raw.clips >= 30) {
+            // A borderless layout table of labels and blank fill-in lines (a signature block) is
+            // a form people type on: text with underlined tabs. One with a grid, shading or no
+            // blank lines is a real table and stays a picture.
+            p.kind = p.verticals == 0 && p.shading == 0 && blankFillIns(p) >= 2 ? .text : .table
+            p.form = p.kind == .text
+        } else { p.kind = .text }
+    }
+
+    /// Black / grey horizontal rules at least 18 pt long in the body: fill-in lines (reviewer
+    /// underlines are chromatic and stay revision marks).
+    static func fillInRules(_ p: Page) -> [CGRect] {
+        p.rules.filter { $0.r.width >= 18 && chroma($0.c) <= 0.25 && $0.r.midY > p.H * 0.08 && $0.r.midY < p.H * 0.88 }.map { $0.r }
+    }
+
+    /// Fill-in rules with mostly nothing written on them.
+    static func blankFillIns(_ p: Page) -> Int {
+        fillInRules(p).filter { r in
+            var ink: CGFloat = 0
+            for v in p.lines where abs(v.y - r.midY) < max(6, v.size) {
+                for c in v.chars where !c.blank && (c.x0 + c.x1) / 2 >= r.minX && (c.x0 + c.x1) / 2 <= r.maxX { ink += c.x1 - c.x0 }
+            }
+            return ink < 0.5 * r.width
+        }.count
+    }
+
+    /// Form page: one paragraph per visual line, plus a line for each row of fill-in rules
+    /// with nothing on it. Rules sitting just under a line's baseline belong to that line.
+    static func formParas(_ p: Page) -> [Para] {
+        var lines = p.lines
+        var loose: [CGRect] = []
+        for r in fillInRules(p) {
+            // A line of text, or a line of only spaces (Word's empty table row), just above it.
+            let near = lines.filter { r.midY >= $0.y - 0.2 * $0.size && r.midY <= $0.y + 0.5 * $0.size + 1.5 }
+            if let v = (near.filter { !$0.blank }.isEmpty ? near : near.filter { !$0.blank })
+                .min(by: { abs($0.y - r.midY) < abs($1.y - r.midY) }) { v.fills.append(r) } else { loose.append(r) }
+        }
+        let ref = lines.first { !$0.blank }
+        for r in loose.sorted(by: { $0.midY < $1.midY }) {
+            if let v = lines.first(where: { $0.chars.allSatisfy { $0.synthetic } && abs($0.y - (r.midY - 2)) < 1.5 }) { v.fills.append(r); continue }
+            guard let ref, let c0 = ref.chars.first(where: { !$0.blank }) else { continue }
+            let v = VLine()
+            v.y = r.midY - 2; v.size = ref.size; v.pitch = ref.pitch; v.blank = true
+            let t = Ch(t: "\t", x0: r.minX, x1: r.minX, top: v.y - c0.z, oy: v.y, z: c0.z, color: 0, font: c0.font)
+            t.synthetic = true
+            v.chars = [t]; v.x0 = r.minX; v.x1 = r.minX; v.fills = [r]
+            lines.append(v)
+        }
+        lines.sort { $0.y < $1.y }
+        return lines.map { v in let pa = Para(); pa.lines = [v]; pa.left = v.x0; return pa }
+    }
+
+    /// A form line as characters with tabs: text segments go to tab stops at their x, and a
+    /// fill-in rule becomes underlined tabs across its span. Every original character is kept
+    /// (comment markers sit on them); joiners between segments become the tabs.
+    static func formLine(_ v: VLine, _ L: CGFloat, marked: (Ch) -> Bool) -> (chars: [Ch], stops: [CGFloat]) {
+        var fills: [CGRect] = []
+        for r in v.fills.sorted(by: { $0.minX < $1.minX }) {
+            if let l = fills.last, r.minX <= l.maxX + 1 { fills[fills.count - 1] = l.union(r) } else { fills.append(r) }
+        }
+        func underlined(_ a: CGFloat, _ b: CGFloat) -> Bool { let m = (a + b) / 2; return fills.contains { $0.minX - 1 <= m && m <= $0.maxX + 1 } }
+        // Segments and the joiners between them, from the line's characters.
+        var segs: [(x0: CGFloat, x1: CGFloat, chars: [Ch])] = []
+        var joiners: [Ch?] = []
+        if !v.segs.isEmpty {
+            var k = 0
+            for (i, sg) in v.segs.enumerated() {
+                var j: Ch? = nil
+                if i > 0, k < v.chars.count, v.chars[k].synthetic { j = v.chars[k]; k += 1 }
+                let n = min(sg.chars.count, v.chars.count - k)
+                var cs = Array(v.chars[k..<(k + n)]); k += n
+                // Trailing spaces of a label run into the fill-in line after it: Word would
+                // push the next tab past its stop. Left out (unless a comment mark sits there).
+                while cs.count > 1, let last = cs.last, last.blank, !marked(last) { cs.removeLast() }
+                let ink = cs.filter { !$0.blank }
+                segs.append(((ink.first ?? cs.first)?.x0 ?? sg.x0, (ink.last ?? cs.last)?.x1 ?? sg.x0, cs))
+                joiners.append(j)
+            }
+        }
+        // Word prints the spaces at the start of a table cell as a segment of their own: no
+        // stop for those (unless a comment mark sits on one; then it is kept as text).
+        let kept = segs.indices.filter { k in
+            !segs[k].chars.allSatisfy { $0.blank } || segs[k].chars.contains(where: marked) || joiners[k].map(marked) == true
+        }
+        var points: [(x: CGFloat, seg: Int?)] = kept.map { (segs[$0].x0, $0) }
+        for r in fills {
+            for x in [r.minX, r.maxX] where !kept.contains(where: { x > segs[$0].x0 - 1 && x < segs[$0].x1 + 1 }) { points.append((x, nil)) }
+        }
+        points.sort { $0.x != $1.x ? $0.x < $1.x : ($0.seg != nil && $1.seg == nil) }
+        var out: [Ch] = [], stops: [CGFloat] = []
+        var cursor = L
+        let template = v.chars.first { !$0.blank } ?? v.chars.first!
+        var pending: Ch? = nil
+        for pt in points {
+            if let k = pt.seg, let j = joiners[k] { pending = j }
+            if pt.x > cursor + 1.5 {
+                let t = pending ?? template.copy()
+                pending = nil
+                t.t = "\t"; t.synthetic = true; t.st = false; t.stc = nil; t.rev = nil
+                t.ul = underlined(cursor, pt.x); t.ulc = nil
+                out.append(t)
+                stops.append(((pt.x - L) * 10).rounded() / 10)
+                cursor = pt.x
+            }
+            if let k = pt.seg {
+                if let j = pending { j.t = " "; j.st = false; j.ul = false; j.rev = nil; out.append(j); pending = nil }
+                out.append(contentsOf: segs[k].chars)
+                cursor = max(cursor, segs[k].x1)
+            }
+        }
+        if out.isEmpty { let t = v.chars[0]; t.t = "\t"; out = [t] }
+        return (out, stops)
     }
 
     // MARK: 4. Balloons and reviewers
@@ -552,16 +722,13 @@ enum RedlineRebuildEngine {
     }
 
     /// A reviewer colour is a chromatic text colour whose characters mostly carry a strike or
-    /// underline rule OF THE SAME colour. Colour alone never makes a revision. Word's link
-    /// colours count only if the colour also has struck text.
+    /// underline rule OF THE SAME colour, and some of it struck through. Colour alone never
+    /// makes a revision, and neither does underlined text alone.
     static func discoverAuthors(_ pages: [Page], _ balloons: [Balloon]) -> [Author] {
-        var total: [Int: Int] = [:], ruled: [Int: Int] = [:], struck: [Int: Int] = [:], barred: [Int: Int] = [:]
+        var total: [Int: Int] = [:], ruled: [Int: Int] = [:], struck: [Int: Int] = [:]
         for p in pages {
             for v in p.lines {
-                // Word draws a change bar in the left margin beside every revised line.
-                let hasBar = p.bars.contains { $0.maxX < v.x0 && $0.minY - 2 <= v.y && v.y <= $0.maxY + 2 }
                 for c in v.chars where !c.blank && !c.synthetic && chroma(c.color) > 0.25 {
-                if hasBar { barred[c.color, default: 0] += 1 }
                 total[c.color, default: 0] += 1
                 if (c.st && c.stc.map { near($0, c.color) } == true) || (c.ul && c.ulc.map { near($0, c.color) } == true) { ruled[c.color, default: 0] += 1 }
                 if c.st && c.stc.map({ near($0, c.color) }) == true { struck[c.color, default: 0] += 1 }
@@ -572,8 +739,9 @@ enum RedlineRebuildEngine {
             let r = ruled[k] ?? 0
             guard r >= 3, Double(r) / Double(total[k]!) >= 0.6 else { return false }
             if links.contains(where: { near($0, k, 6) }) && (struck[k] ?? 0) == 0 { return false }
-            // Underlined colour alone could be links: corroborate with struck text or change bars.
-            return (struck[k] ?? 0) > 0 || (barred[k] ?? 0) > 0
+            // An underlined colour alone could be links (any link colour, not only Word's), and a
+            // margin rule next to it could be a page border: only struck text proves a reviewer.
+            return (struck[k] ?? 0) > 0
         }
         // First appearance order keeps "Reviewer 1, 2" stable.
         var order: [Int] = []
@@ -989,7 +1157,7 @@ enum RedlineRebuildEngine {
                     para.firstLine = firstX - left
                     // Tab stops: tabs and wide blanks.
                     var stops: [CGFloat] = []
-                    for v in lines {
+                    for v in lines where !p.form {
                         for c in v.chars where c.t == "\t" || (c.blank && c.x1 - c.x0 > 5) {
                             c.t = "\t"
                             if abs(c.x1 - left) > 1.2 { stops.append(((c.x1 - L) * 10).rounded() / 10) }
@@ -998,7 +1166,7 @@ enum RedlineRebuildEngine {
                     para.tabStops = stops
                     // A centred single line.
                     let cx = (v0.x0 + v0.x1) / 2
-                    if lines.count == 1 && !pa.hang && v0.x0 - L > 40 && (abs(cx - W / 2) < 4 || abs(cx - centre) < 4) && v0.segs.count == 1 {
+                    if !p.form && lines.count == 1 && !pa.hang && v0.x0 - L > 40 && (abs(cx - W / 2) < 4 || abs(cx - centre) < 4) && v0.segs.count == 1 {
                         para.center = true; para.leftIndent = 0; para.firstLine = 0
                     }
                     // Exact line pitch and the space above, from the baselines.
@@ -1020,6 +1188,12 @@ enum RedlineRebuildEngine {
                             let j = prev.copy(); j.t = " "; j.synthetic = true; chars.append(j)
                         }
                         chars.append(contentsOf: v.chars)
+                    }
+                    if p.form {
+                        // Labels and fill-in lines: text at tab stops, blank lines as underlined tabs.
+                        let f = formLine(v0, L) { markers[ObjectIdentifier($0)] != nil }
+                        chars = f.chars
+                        para.tabStops = f.stops; para.leftIndent = 0; para.firstLine = 0
                     }
                     let c0 = chars[0]
                     para.mark = RedlineRunStyle(font: family(c0.font), bold: c0.font.bold, italic: c0.font.italic, size: c0.z)
@@ -1092,17 +1266,21 @@ enum RedlineRebuildEngine {
     static func renderPage(_ doc: PDFDocument, _ p: Page, dpi: CGFloat) -> Data? {
         // The shrunk page only (not the balloon pane), scaled back up to full size.
         let crop = CGRect(x: p.x0, y: p.y0, width: p.W * p.s, height: p.H * p.s)
-        return render(doc, p, crop, pixelsWide: Int(p.W / 72 * dpi), jpeg: true)
+        return render(doc, p, crop, pixelsWide: pixels(p.W / 72 * dpi), jpeg: true)
     }
 
     static func renderCrop(_ doc: PDFDocument, _ p: Page, _ mapped: CGRect) -> Data? {
         let crop = CGRect(x: p.x0 + mapped.minX * p.s, y: p.y0 + mapped.minY * p.s, width: mapped.width * p.s, height: mapped.height * p.s)
-        return render(doc, p, crop, pixelsWide: Int(mapped.width / 72 * 300), jpeg: false)
+        return render(doc, p, crop, pixelsWide: pixels(mapped.width / 72 * 300), jpeg: false)
     }
 
+    /// A pixel count from page geometry: never traps (non-finite or huge values clamp).
+    static func pixels(_ v: CGFloat) -> Int { v.isFinite ? Int(max(0, min(20_000, v))) : 0 }
+
     static func render(_ doc: PDFDocument, _ p: Page, _ crop: CGRect, pixelsWide: Int, jpeg: Bool) -> Data? {
-        guard let page = doc.page(at: p.index), crop.width > 1, crop.height > 1 else { return nil }
-        let pw = max(8, min(6000, pixelsWide)), ph = max(8, Int((CGFloat(pw) * crop.height / crop.width).rounded()))
+        guard let page = doc.page(at: p.index), crop.width > 1, crop.height > 1,
+              [crop.minX, crop.minY, crop.width, crop.height].allSatisfy({ $0.isFinite && abs($0) <= 100_000 }) else { return nil }
+        let pw = max(8, min(6000, pixelsWide)), ph = max(8, min(12_000, pixels((CGFloat(pw) * crop.height / crop.width).rounded())))
         guard let ctx = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         ctx.setFillColor(.white); ctx.fill(CGRect(x: 0, y: 0, width: pw, height: ph))
@@ -1237,13 +1415,9 @@ enum RedlineValidator {
         return Double(hit) / Double(a.count)
     }
 
+    /// Runs on the caller's (background) thread: the OOXML importer does not use WebKit, so it
+    /// needs no main thread, and up to ~40 MB of page pictures would stall the UI there.
     static func opens(_ url: URL) -> Bool {
-        func load() -> Bool {
-            (try? NSAttributedString(url: url, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML], documentAttributes: nil)) != nil
-        }
-        if Thread.isMainThread { return load() }
-        var ok = false
-        DispatchQueue.main.sync { ok = load() }
-        return ok
+        (try? NSAttributedString(url: url, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML], documentAttributes: nil)) != nil
     }
 }

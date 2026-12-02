@@ -1,0 +1,44 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<<  /Length 862 >>
+stream
+0.949 g 400 118.8 212 554.4 re f
+0 g BT /F1 7 Tf 410 640 Td (Order summary) Tj ET
+0 g BT /F1 7 Tf 410 630 Td (Total due: 120.00) Tj ET
+0.5 G 0.75 w 70 520 m 70 610 l S
+0 g BT /F1 7 Tf 80 600 Td (Invoice line 0: garden maintenance visit, two hours.) Tj ET
+0 g BT /F1 7 Tf 80 590 Td (Invoice line 1: garden maintenance visit, two hours.) Tj ET
+0 g BT /F1 7 Tf 80 580 Td (Invoice line 2: garden maintenance visit, two hours.) Tj ET
+0 g BT /F1 7 Tf 80 570 Td (Invoice line 3: garden maintenance visit, two hours.) Tj ET
+0 g BT /F1 7 Tf 80 560 Td (Invoice line 4: garden maintenance visit, two hours.) Tj ET
+0 g BT /F1 7 Tf 80 550 Td (Invoice line 5: garden maintenance visit, two hours.) Tj ET
+0.067 0.333 0.8 rg BT /F1 7 Tf 80 540 Td (www.example.com/pay) Tj ET
+0.067 0.333 0.8 rg 80 538.80 70 0.5 re f
+0 g BT /F1 7 Tf 80 530 Td (Thank you for your business.) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000001155 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1225
+%%EOF
