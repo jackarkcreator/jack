@@ -33,6 +33,9 @@ extension DocumentWindowController {
         let mark = NSButton(checkboxWithTitle: "Highlight words to double-check", target: nil, action: nil)
         mark.state = .on
         let markHint = ToolSheet.note("Words the scan made hard to read are marked yellow in Word. Remove the highlight once checked.")
+        let redline = NSButton(checkboxWithTitle: "Rebuild Word review markup as tracked changes", target: nil, action: nil)
+        redline.state = .on
+        redline.isHidden = true            // shown only when the PDF is a Word "All Markup" printout
         let bar = NSProgressIndicator()
         bar.isIndeterminate = false
         bar.minValue = 0
@@ -46,14 +49,16 @@ extension DocumentWindowController {
         sheet.addRow("Keep", letterhead)
         sheet.addRow(nil, mark)
         sheet.addRow(nil, markHint)
+        sheet.addRow(nil, redline)
         sheet.addRow("Result", big)
-        let optionViews: [NSView] = [layout, layoutHint, letterhead, mark, markHint]
+        let optionViews: [NSView] = [layout, layoutHint, letterhead, mark, markHint, redline]
         sheet.addRow("Working", bar)
 
         // How many pages are scans (cheap: text layer + page-sized image), off the main thread.
         DispatchQueue.global(qos: .userInitiated).async {
             let copy = PDFDocument(data: data)
             var scans = 0
+            let review = copy?.documentRef.map { MarkupPrintDetector.looksLikeMarkupPrint($0) } ?? false
             for i in 0..<(copy?.pageCount ?? 0) {
                 guard let p = copy?.page(at: i) else { continue }
                 let text = (p.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -61,6 +66,13 @@ extension DocumentWindowController {
             }
             DispatchQueue.main.async { [weak sheet] in
                 guard let sheet else { return }
+                if review {
+                    // Picture pages of a review printout are not scans to read; say what it is.
+                    found.stringValue = "\(total) page\(total == 1 ? "" : "s") \u{00B7} Word review printout"
+                    redline.isHidden = false
+                    sheet.layout()
+                    return
+                }
                 found.stringValue = scans == 0 ? "\(total) page\(total == 1 ? "" : "s") with text"
                     : scans == total ? "\(total) scanned page\(total == 1 ? "" : "s")"
                     : "\(total) pages \u{00B7} \(scans) scanned"
@@ -94,7 +106,7 @@ extension DocumentWindowController {
             phase = .done(url)
             bar.isHidden = true
             big.isHidden = false
-            big.stringValue = String(format: "%.1f%% match", r.agreement * 100)
+            big.stringValue = r.redline != nil ? "Redline" : String(format: "%.1f%% match", r.agreement * 100)
             // The result replaces the options, so the sheet stays short enough for any window.
             for v in optionViews { v.isHidden = true }
             var lines: [String] = []
@@ -103,8 +115,17 @@ extension DocumentWindowController {
                 lines.append("Pages \(m.lowerBound)\u{2013}\(m.upperBound) aren\u{2019}t in this PDF (the footers say \(m.upperBound)). Get them before relying on it.")
                 tone = .warn
             }
-            lines.append("\(url.lastPathComponent) is ready next to the PDF \u{00B7} \(r.pages) page\(r.pages == 1 ? "" : "s"). "
-                + (r.scannedPages > 0 ? "Each word was read twice to check it." : "Each word was checked against the PDF\u{2019}s text."))
+            if let rl = r.redline {
+                lines.append("\(url.lastPathComponent) is ready next to the PDF \u{00B7} \(r.pages) page\(r.pages == 1 ? "" : "s"), "
+                    + "\(rl.insertions + rl.deletions) tracked change\(rl.insertions + rl.deletions == 1 ? "" : "s"), \(rl.comments + rl.replies) comment\(rl.comments + rl.replies == 1 ? "" : "s").")
+                if rl.picturePages > 0 { lines.append("\(rl.picturePages) page\(rl.picturePages == 1 ? "" : "s") kept as pictures.") }
+                if rl.approximateComments > 0 { lines.append("\(rl.approximateComments) comment\(rl.approximateComments == 1 ? "" : "s") placed approximately."); tone = .warn }
+                lines.append("Rebuilt from a printout: check the tracked changes against the PDF before relying on them.")
+            } else {
+                lines.append("\(url.lastPathComponent) is ready next to the PDF \u{00B7} \(r.pages) page\(r.pages == 1 ? "" : "s"). "
+                    + (r.scannedPages > 0 ? "Each word was read twice to check it." : "Each word was checked against the PDF\u{2019}s text."))
+                if let f = r.redlineFallback { lines.append("The review markup couldn\u{2019}t be rebuilt (\(f)), so this is plain text."); tone = .warn }
+            }
             if r.uncertainWords > 0 {
                 lines.append(mark.state == .on
                     ? "\(r.uncertainWords) word\(r.uncertainWords == 1 ? "" : "s") highlighted yellow to check."
@@ -126,7 +147,7 @@ extension DocumentWindowController {
         func run(to out: URL) {
             phase = .working
             stopLock.lock(); stop = false; stopLock.unlock()
-            for v in [layout, letterhead, mark] { v.isEnabled = false }
+            for v in [layout, letterhead, mark, redline] { v.isEnabled = false }
             bar.isHidden = false
             bar.maxValue = Double(total)
             bar.doubleValue = 0
@@ -137,6 +158,7 @@ extension DocumentWindowController {
             opts.matchPages = layout.selectedSegment == 0
             opts.keepLetterhead = letterhead.state == .on
             opts.markUncertain = mark.state == .on
+            opts.rebuildMarkup = redline.state == .on
             DispatchQueue.global(qos: .userInitiated).async {
                 // PDFKit isn't thread-safe: the engine works on its own copy of what's on screen.
                 guard let work = PDFDocument(data: data) else {

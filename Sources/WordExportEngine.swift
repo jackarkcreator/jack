@@ -21,6 +21,7 @@ enum WordExportEngine {
         var matchPages = true          // page breaks where the PDF's pages break
         var keepLetterhead = true      // repeated top-of-page block → one header image
         var markUncertain = true       // yellow highlight on words to double-check
+        var rebuildMarkup = true       // a Word "All Markup" printout becomes a real redline (RedlineRebuildEngine)
     }
 
     struct Report {
@@ -38,6 +39,8 @@ enum WordExportEngine {
         var declaredPageTotal: Int? = nil
         var readback: Double = 0
         var debug: [String] = []
+        var redline: RedlineSummary? = nil     // set when the review printout was rebuilt as a redline
+        var redlineFallback: String? = nil     // why a review printout went through the ordinary path
 
         var missingPages: ClosedRange<Int>? {
             guard let t = declaredPageTotal, t > pages, t - pages < 500 else { return nil }
@@ -46,6 +49,7 @@ enum WordExportEngine {
         var agreement: Double { words == 0 ? 1 : Double(agreedWords) / Double(words) }
 
         var summary: String {
+            if let r = redline { return r.line }
             var s = "\(pages) page(s), \(words) words"
             s += scannedPages > 0
                 ? String(format: " · %.1f%% read the same twice", agreement * 100)
@@ -56,6 +60,7 @@ enum WordExportEngine {
             if leftOutMarks > signaturePlaceholders { s += " · \(leftOutMarks - signaturePlaceholders) unreadable mark(s) left out" }
             if let m = missingPages { s += " · footers say \(m.upperBound) pages, pages \(m.lowerBound)–\(m.upperBound) not in this PDF" }
             s += String(format: " · read-back %.1f%%", readback * 100)
+            if let f = redlineFallback { s += " · Word review printout not rebuilt (\(f))" }
             return s
         }
     }
@@ -152,6 +157,30 @@ enum WordExportEngine {
         var report = Report()
         report.pages = doc.pageCount
         guard doc.pageCount > 0 else { throw ExportError.noText }
+
+        // 0. A PDF printed from Word with "All Markup" showing is rebuilt as a real redline
+        //    (tracked changes, comments). Anything doubtful falls through to the ordinary path
+        //    below with the reason in the report; nothing half-written is ever left at `url`.
+        if options.rebuildMarkup, let cg = doc.documentRef, MarkupPrintDetector.looksLikeMarkupPrint(cg) {
+            do {
+                let r = try RedlineRebuildEngine.rebuild(doc, to: url, title: title,
+                                                         options: RedlineRebuildEngine.Options(matchPages: options.matchPages),
+                                                         progress: progress, cancelled: cancelled)
+                report.redline = r
+                report.words = r.words
+                report.agreedWords = r.words
+                report.readback = r.readback
+                report.debug += r.debug
+                return report
+            } catch is CancellationError {
+                throw ExportError.cancelled
+            } catch let e as RedlineError {
+                report.redlineFallback = e.reason
+                report.debug.append("review printout: fell back to the ordinary path (\(e.reason))")
+            } catch {
+                report.redlineFallback = error.localizedDescription
+            }
+        }
 
         // 1. Read every page.
         var pages: [PageData] = []

@@ -97,7 +97,9 @@ final class WordConvertCard: NSObject {
             return { job.state = .failed; job.message = "This PDF is locked with a password. Open it in Jack to unlock it first." }
         }
         var scans = 0
-        for i in 0..<doc.pageCount {
+        // A Word review printout's picture pages are not scans to read (it is rebuilt as a redline).
+        let review = doc.documentRef.map { MarkupPrintDetector.looksLikeMarkupPrint($0) } ?? false
+        for i in 0..<doc.pageCount where !review {
             guard let p = doc.page(at: i) else { continue }
             let text = (p.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if text.count <= 20 || WordExportEngine.isScanPage(p) { scans += 1 }

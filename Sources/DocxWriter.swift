@@ -348,3 +348,361 @@ enum ZipWriter {
     static func le16(_ v: UInt16) -> Data { Data([UInt8(v & 0xFF), UInt8(v >> 8)]) }
     static func le32(_ v: UInt32) -> Data { Data([UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8(v >> 24)]) }
 }
+
+// MARK: - Review redline package
+//
+// Used only by RedlineRebuildEngine (Word "All Markup" printouts rebuilt as real redlines):
+// tracked insertions / deletions (w:ins / w:del, no dates: a printout carries none), comments
+// with replies (comments.xml + commentsExtended.xml), several sections each with its own header
+// and footer, and full-page pictures anchored behind the text. Kept apart from DocxModel so
+// the ordinary Save as Word output is unchanged byte for byte.
+
+struct RedlineRunStyle: Equatable {
+    var font = "Times New Roman"
+    var bold = false
+    var italic = false
+    var size: CGFloat = 11
+    var underline = false
+    var strike = false
+    var color: String? = nil          // "RRGGBB"
+}
+
+enum RedlineRevision: Equatable {
+    case ins(String)                  // author
+    case del(String)
+}
+
+enum RedlineInline {
+    case text(String, RedlineRunStyle, RedlineRevision?)   // "\t" inside the text becomes a tab
+    case commentStart(Int)
+    case commentEnd(Int)              // range end plus the comment reference mark
+    case picture(Int)                 // index into RedlineDocModel.pictures, anchored full page behind text
+}
+
+struct RedlineSection {
+    var pageWidth: CGFloat = 612, pageHeight: CGFloat = 792
+    var left: CGFloat = 72, right: CGFloat = 72, top: CGFloat = 72, bottom: CGFloat = 72
+    var headerDistance: CGFloat = 36, footerDistance: CGFloat = 36
+    var header = 0                    // index into RedlineDocModel.headers (every section names its own)
+    var footer = 0                    // index into RedlineDocModel.footers
+}
+
+struct RedlineParagraph {
+    var items: [RedlineInline] = []
+    var pageBreakBefore = false
+    var tabStops: [CGFloat] = []      // from the left margin
+    var spaceBefore: CGFloat = 0
+    var lineExact: CGFloat? = nil     // exact line pitch; nil = single, auto
+    var leftIndent: CGFloat = 0
+    var firstLine: CGFloat = 0        // negative = hanging
+    var center = false
+    var mark = RedlineRunStyle()      // paragraph-mark formatting
+    var markSize: CGFloat? = nil      // overrides mark.size (spacer paragraphs)
+    var markRevision: RedlineRevision? = nil   // whole paragraph inserted / deleted
+    var section: RedlineSection? = nil         // this paragraph closes a section
+}
+
+struct RedlineHeader {
+    var image: Data? = nil            // nil = an empty header (keeps the previous section's from showing)
+    var imageExt = "png"
+    var size: CGSize = .zero          // points
+    var offsetX: CGFloat = 0          // from the left margin
+}
+
+struct RedlineFooter {
+    var empty = true
+    var font = "Arial"
+    var size: CGFloat = 8
+    var prefix = "", middle: String? = nil, suffix = ""   // prefix PAGE [middle NUMPAGES] suffix
+    var staticText: String? = nil     // a repeated footer without a page number
+}
+
+struct RedlineComment {
+    var id: Int
+    var author: String
+    var initials: String
+    var text: String
+    var parent: Int? = nil            // id of the parent comment (a reply)
+}
+
+struct RedlineDocModel {
+    var title = ""
+    var baseFont = "Times New Roman"
+    var baseSize: CGFloat = 11
+    var paragraphs: [RedlineParagraph] = []
+    var finalSection = RedlineSection()
+    var headers: [RedlineHeader] = [RedlineHeader()]
+    var footers: [RedlineFooter] = [RedlineFooter()]
+    var comments: [RedlineComment] = []
+    var pictures: [(data: Data, size: CGSize)] = []   // JPEG, page size in points
+}
+
+extension DocxWriter {
+
+    static let nsRedline = """
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" \
+    xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" \
+    xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" \
+    xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" \
+    xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" \
+    xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" \
+    xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" \
+    xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml" \
+    mc:Ignorable="w14 w15"
+    """
+
+    /// Every part of the package, unzipped, so it can be validated before anything is written.
+    static func redlineParts(_ m: RedlineDocModel) -> [(String, Data)] {
+        var w = RedlineXML(m)
+        let doc = w.document()
+        var parts: [(String, Data)] = []
+        let rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        var docRels: [(String, String, String)] = [
+            ("rIdStyles", "\(rels)/styles", "styles.xml"), ("rIdSettings", "\(rels)/settings", "settings.xml")]
+        var ct = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            + "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            + "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+            + "<Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>"
+            + "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+            + "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>"
+            + "<Override PartName=\"/word/settings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml\"/>"
+            + "<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>"
+            + "<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>"
+        for (i, h) in m.headers.enumerated() {
+            let n = i + 1
+            docRels.append(("rIdH\(n)", "\(rels)/header", "header\(n).xml"))
+            ct += "<Override PartName=\"/word/header\(n).xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>"
+            parts.append(("word/header\(n).xml", Data(w.header(h, index: n).utf8)))
+            if let img = h.image {
+                let media = "media/header\(n).\(h.imageExt)"
+                parts.append(("word/_rels/header\(n).xml.rels", Data(relsXML([("rIdImg", "\(rels)/image", media)]).utf8)))
+                parts.append(("word/\(media)", img))
+            }
+        }
+        for (i, f) in m.footers.enumerated() {
+            let n = i + 1
+            docRels.append(("rIdF\(n)", "\(rels)/footer", "footer\(n).xml"))
+            ct += "<Override PartName=\"/word/footer\(n).xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>"
+            parts.append(("word/footer\(n).xml", Data(w.footer(f).utf8)))
+        }
+        for (i, p) in m.pictures.enumerated() {
+            docRels.append(("rIdPic\(i + 1)", "\(rels)/image", "media/page\(i + 1).jpg"))
+            parts.append(("word/media/page\(i + 1).jpg", p.data))
+        }
+        if !m.comments.isEmpty {
+            docRels.append(("rIdComments", "\(rels)/comments", "comments.xml"))
+            docRels.append(("rIdCommentsEx", "http://schemas.microsoft.com/office/2011/relationships/commentsExtended", "commentsExtended.xml"))
+            ct += "<Override PartName=\"/word/comments.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml\"/>"
+                + "<Override PartName=\"/word/commentsExtended.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml\"/>"
+            let (c, cx) = w.comments()
+            parts.append(("word/comments.xml", Data(c.utf8)))
+            parts.append(("word/commentsExtended.xml", Data(cx.utf8)))
+        }
+        ct += "</Types>"
+        parts.insert(("[Content_Types].xml", Data(ct.utf8)), at: 0)
+        parts.insert(("_rels/.rels", Data(rootRels.utf8)), at: 1)
+        parts.insert(("docProps/core.xml", Data(core(m.title).utf8)), at: 2)
+        parts.insert(("docProps/app.xml", Data(app.utf8)), at: 3)
+        parts.insert(("word/document.xml", Data(doc.utf8)), at: 4)
+        parts.insert(("word/styles.xml", Data(redlineStyles(m).utf8)), at: 5)
+        parts.insert(("word/settings.xml", Data(settings.utf8)), at: 6)
+        parts.insert(("word/_rels/document.xml.rels", Data(relsXML(docRels).utf8)), at: 7)
+        return parts
+    }
+
+    static func relsXML(_ r: [(String, String, String)]) -> String {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+            + r.map { "<Relationship Id=\"\($0.0)\" Type=\"\($0.1)\" Target=\"\($0.2)\"/>" }.joined() + "</Relationships>"
+    }
+
+    static func redlineStyles(_ m: RedlineDocModel) -> String {
+        let f = esc(m.baseFont)
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:styles \(nsRedline)>"
+            + "<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"\(f)\" w:eastAsia=\"\(f)\" w:hAnsi=\"\(f)\" w:cs=\"\(f)\"/>"
+            + "<w:sz w:val=\"\(hp(m.baseSize))\"/><w:szCs w:val=\"\(hp(m.baseSize))\"/><w:lang w:val=\"en-US\"/></w:rPr></w:rPrDefault>"
+            + "<w:pPrDefault><w:pPr><w:spacing w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults>"
+            + "<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/></w:style>"
+            + "<w:style w:type=\"character\" w:default=\"1\" w:styleId=\"DefaultParagraphFont\"><w:name w:val=\"Default Paragraph Font\"/><w:uiPriority w:val=\"1\"/><w:semiHidden/></w:style>"
+            + "<w:style w:type=\"character\" w:styleId=\"CommentReference\"><w:name w:val=\"annotation reference\"/><w:basedOn w:val=\"DefaultParagraphFont\"/><w:rPr><w:sz w:val=\"16\"/><w:szCs w:val=\"16\"/></w:rPr></w:style>"
+            + "<w:style w:type=\"paragraph\" w:styleId=\"CommentText\"><w:name w:val=\"annotation text\"/><w:basedOn w:val=\"Normal\"/><w:rPr><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr></w:style>"
+            + "<w:style w:type=\"paragraph\" w:styleId=\"Header\"><w:name w:val=\"header\"/><w:basedOn w:val=\"Normal\"/></w:style>"
+            + "<w:style w:type=\"paragraph\" w:styleId=\"Footer\"><w:name w:val=\"footer\"/><w:basedOn w:val=\"Normal\"/></w:style>"
+            + "</w:styles>"
+    }
+
+    static func writeRedline(_ parts: [(String, Data)], to url: URL) throws {
+        try ZipWriter.archive(parts).write(to: url, options: .atomic)
+    }
+}
+
+/// Serialiser state for one redline package (revision ids, drawing ids).
+struct RedlineXML {
+    let m: RedlineDocModel
+    var revId = 1
+    var drawingId = 1000
+    init(_ m: RedlineDocModel) { self.m = m }
+
+    typealias W = DocxWriter
+
+    func rPr(_ s: RedlineRunStyle, size: CGFloat? = nil, extra: String = "") -> String {
+        let f = W.esc(s.font)
+        var b = "<w:rFonts w:ascii=\"\(f)\" w:hAnsi=\"\(f)\" w:eastAsia=\"\(f)\" w:cs=\"\(f)\"/>"
+        if s.bold { b += "<w:b/><w:bCs/>" }
+        if s.italic { b += "<w:i/><w:iCs/>" }
+        if s.strike { b += "<w:strike/>" }
+        if let c = s.color { b += "<w:color w:val=\"\(c)\"/>" }
+        let z = W.hp(size ?? s.size)
+        b += "<w:sz w:val=\"\(z)\"/><w:szCs w:val=\"\(z)\"/>"
+        if s.underline { b += "<w:u w:val=\"single\"/>" }
+        return "<w:rPr>\(extra)\(b)</w:rPr>"
+    }
+
+    func textXML(_ t: String, deleted: Bool) -> String {
+        let tag = deleted ? "w:delText" : "w:t"
+        var out = "", buf = ""
+        for ch in t {
+            if ch == "\t" {
+                if !buf.isEmpty { out += "<\(tag) xml:space=\"preserve\">\(W.esc(buf))</\(tag)>"; buf = "" }
+                out += "<w:tab/>"
+            } else { buf.append(ch) }
+        }
+        if !buf.isEmpty { out += "<\(tag) xml:space=\"preserve\">\(W.esc(buf))</\(tag)>" }
+        return out
+    }
+
+    mutating func document() -> String {
+        var b = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:document \(W.nsRedline)><w:body>"
+        for p in m.paragraphs { b += paragraph(p) }
+        b += sectPr(m.finalSection)
+        return b + "</w:body></w:document>"
+    }
+
+    func sectPr(_ s: RedlineSection) -> String {
+        "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rIdH\(s.header + 1)\"/><w:footerReference w:type=\"default\" r:id=\"rIdF\(s.footer + 1)\"/>"
+            + "<w:type w:val=\"nextPage\"/><w:pgSz w:w=\"\(W.tw(s.pageWidth))\" w:h=\"\(W.tw(s.pageHeight))\"/>"
+            + "<w:pgMar w:top=\"\(W.tw(s.top))\" w:right=\"\(W.tw(s.right))\" w:bottom=\"\(W.tw(s.bottom))\" w:left=\"\(W.tw(s.left))\" w:header=\"\(W.tw(s.headerDistance))\" w:footer=\"\(W.tw(s.footerDistance))\" w:gutter=\"0\"/>"
+            + "<w:cols w:space=\"720\"/></w:sectPr>"
+    }
+
+    mutating func paragraph(_ p: RedlineParagraph) -> String {
+        // pPr order (Word is strict): keepNext, pageBreakBefore, widowControl, tabs, spacing, ind, jc, rPr, sectPr
+        var b = "<w:p><w:pPr><w:keepNext w:val=\"0\"/>"
+        if p.pageBreakBefore { b += "<w:pageBreakBefore/>" }
+        b += "<w:widowControl w:val=\"0\"/>"
+        let stops = Array(Set(p.tabStops.filter { $0 > 0 }.map { W.tw($0) })).sorted()
+        if !stops.isEmpty { b += "<w:tabs>" + stops.map { "<w:tab w:val=\"left\" w:pos=\"\($0)\"/>" }.joined() + "</w:tabs>" }
+        if let l = p.lineExact {
+            b += "<w:spacing w:before=\"\(W.tw(p.spaceBefore))\" w:after=\"0\" w:line=\"\(max(20, W.tw(l)))\" w:lineRule=\"exact\"/>"
+        } else {
+            b += "<w:spacing w:before=\"\(W.tw(p.spaceBefore))\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/>"
+        }
+        b += "<w:ind w:left=\"\(W.tw(p.leftIndent))\""
+        if p.firstLine < -0.01 { b += " w:hanging=\"\(W.tw(-p.firstLine))\"/>" }
+        else if p.firstLine > 0.01 { b += " w:firstLine=\"\(W.tw(p.firstLine))\"/>" } else { b += " w:firstLine=\"0\"/>" }
+        if p.center { b += "<w:jc w:val=\"center\"/>" }
+        var markRev = ""
+        if let r = p.markRevision {
+            switch r {
+            case .ins(let a): markRev = "<w:ins w:id=\"\(revId)\" w:author=\"\(W.esc(a))\"/>"
+            case .del(let a): markRev = "<w:del w:id=\"\(revId)\" w:author=\"\(W.esc(a))\"/>"
+            }
+            revId += 1
+        }
+        b += rPr(p.mark, size: p.markSize, extra: markRev)
+        if let s = p.section { b += sectPr(s) }
+        b += "</w:pPr>"
+        for it in p.items {
+            switch it {
+            case .commentStart(let id): b += "<w:commentRangeStart w:id=\"\(id)\"/>"
+            case .commentEnd(let id):
+                b += "<w:commentRangeEnd w:id=\"\(id)\"/><w:r><w:rPr><w:rStyle w:val=\"CommentReference\"/></w:rPr><w:commentReference w:id=\"\(id)\"/></w:r>"
+            case .picture(let i): b += "<w:r>\(anchor(i))</w:r>"
+            case .text(let t, let s, let rev):
+                let deleted: Bool
+                if case .del = rev { deleted = true } else { deleted = false }
+                let run = "<w:r>\(rPr(s))\(textXML(t, deleted: deleted))</w:r>"
+                switch rev {
+                case .none: b += run
+                case .ins(let a): b += "<w:ins w:id=\"\(revId)\" w:author=\"\(W.esc(a))\">\(run)</w:ins>"; revId += 1
+                case .del(let a): b += "<w:del w:id=\"\(revId)\" w:author=\"\(W.esc(a))\">\(run)</w:del>"; revId += 1
+                }
+            }
+        }
+        return b + "</w:p>"
+    }
+
+    mutating func anchor(_ i: Int) -> String {
+        let pic = m.pictures[i]
+        let cx = W.emu(pic.size.width), cy = W.emu(pic.size.height)
+        drawingId += 1
+        let id = drawingId
+        return "<w:drawing><wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" relativeHeight=\"\(id)\" behindDoc=\"1\" locked=\"1\" layoutInCell=\"1\" allowOverlap=\"1\">"
+            + "<wp:simplePos x=\"0\" y=\"0\"/><wp:positionH relativeFrom=\"page\"><wp:posOffset>0</wp:posOffset></wp:positionH>"
+            + "<wp:positionV relativeFrom=\"page\"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx=\"\(cx)\" cy=\"\(cy)\"/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/><wp:wrapNone/>"
+            + "<wp:docPr id=\"\(id)\" name=\"Page picture \(i + 1)\"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr>"
+            + "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic>"
+            + "<pic:nvPicPr><pic:cNvPr id=\"\(id)\" name=\"page\(i + 1).jpg\"/><pic:cNvPicPr/></pic:nvPicPr>"
+            + "<pic:blipFill><a:blip r:embed=\"rIdPic\(i + 1)\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>"
+            + "<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"\(cx)\" cy=\"\(cy)\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>"
+            + "</pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing>"
+    }
+
+    func header(_ h: RedlineHeader, index: Int) -> String {
+        var b = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:hdr \(W.nsRedline)>"
+        guard h.image != nil else {
+            return b + "<w:p><w:pPr><w:pStyle w:val=\"Header\"/><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/></w:pPr></w:p></w:hdr>"
+        }
+        let cx = W.emu(h.size.width), cy = W.emu(h.size.height), id = 900 + index
+        b += "<w:p><w:pPr><w:pStyle w:val=\"Header\"/><w:spacing w:before=\"0\" w:after=\"0\"/><w:ind w:left=\"\(W.tw(h.offsetX))\"/></w:pPr><w:r><w:drawing>"
+            + "<wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"\(cx)\" cy=\"\(cy)\"/><wp:docPr id=\"\(id)\" name=\"Header picture \(index)\"/>"
+            + "<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr>"
+            + "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic>"
+            + "<pic:nvPicPr><pic:cNvPr id=\"\(id)\" name=\"header\(index).\(h.imageExt)\"/><pic:cNvPicPr/></pic:nvPicPr>"
+            + "<pic:blipFill><a:blip r:embed=\"rIdImg\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>"
+            + "<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"\(cx)\" cy=\"\(cy)\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>"
+            + "</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:hdr>"
+        return b
+    }
+
+    func footer(_ f: RedlineFooter) -> String {
+        var b = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:ftr \(W.nsRedline)>"
+        if f.empty {
+            return b + "<w:p><w:pPr><w:pStyle w:val=\"Footer\"/><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/></w:pPr></w:p></w:ftr>"
+        }
+        let st = RedlineRunStyle(font: f.font, size: f.size)
+        let r = rPr(st)
+        func lit(_ s: String) -> String { s.isEmpty ? "" : "<w:r>\(r)<w:t xml:space=\"preserve\">\(W.esc(s))</w:t></w:r>" }
+        func field(_ instr: String) -> String {
+            "<w:r>\(r)<w:fldChar w:fldCharType=\"begin\"/></w:r><w:r>\(r)<w:instrText xml:space=\"preserve\"> \(instr) </w:instrText></w:r>"
+                + "<w:r>\(r)<w:fldChar w:fldCharType=\"separate\"/></w:r><w:r>\(r)<w:t>1</w:t></w:r><w:r>\(r)<w:fldChar w:fldCharType=\"end\"/></w:r>"
+        }
+        b += "<w:p><w:pPr><w:pStyle w:val=\"Footer\"/><w:spacing w:before=\"0\" w:after=\"0\"/><w:jc w:val=\"center\"/></w:pPr>"
+        if let s = f.staticText { b += lit(s) }
+        else {
+            b += lit(f.prefix) + field("PAGE")
+            if let mid = f.middle { b += lit(mid) + field("NUMPAGES") }
+            b += lit(f.suffix)
+        }
+        return b + "</w:p></w:ftr>"
+    }
+
+    func comments() -> (String, String) {
+        var cx = "", ex = ""
+        var paraOf: [Int: String] = [:]
+        for (k, c) in m.comments.enumerated() { paraOf[c.id] = String(format: "%08X", 0x10000000 + k * 16 + 1) }
+        for (k, c) in m.comments.enumerated() {
+            let lines = c.text.components(separatedBy: "\n")
+            var ps = ""
+            for (j, t) in lines.enumerated() {
+                let pid = j == lines.count - 1 ? paraOf[c.id]! : String(format: "%08X", 0x20000000 + k * 64 + j)
+                let ref = j == 0 ? "<w:r><w:rPr><w:rStyle w:val=\"CommentReference\"/></w:rPr><w:annotationRef/></w:r>" : ""
+                ps += "<w:p w14:paraId=\"\(pid)\" w14:textId=\"77777777\"><w:pPr><w:pStyle w:val=\"CommentText\"/></w:pPr>\(ref)<w:r><w:t xml:space=\"preserve\">\(W.esc(t))</w:t></w:r></w:p>"
+            }
+            cx += "<w:comment w:id=\"\(c.id)\" w:author=\"\(W.esc(c.author))\" w:initials=\"\(W.esc(c.initials))\">\(ps)</w:comment>"
+            let parent = c.parent.flatMap { paraOf[$0] }.map { " w15:paraIdParent=\"\($0)\"" } ?? ""
+            ex += "<w15:commentEx w15:paraId=\"\(paraOf[c.id]!)\"\(parent) w15:done=\"0\"/>"
+        }
+        let head = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        return (head + "<w:comments \(W.nsRedline)>\(cx)</w:comments>", head + "<w15:commentsEx \(W.nsRedline)>\(ex)</w15:commentsEx>")
+    }
+}
