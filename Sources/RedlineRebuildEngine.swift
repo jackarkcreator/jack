@@ -723,25 +723,34 @@ enum RedlineRebuildEngine {
 
     /// A reviewer colour is a chromatic text colour whose characters mostly carry a strike or
     /// underline rule OF THE SAME colour, and some of it struck through. Colour alone never
-    /// makes a revision, and neither does underlined text alone.
+    /// makes a revision. Underlined text alone does only once a comment label ("Commented
+    /// [AB1]:") has proven the file is a review printout, and never in a hyperlink colour: a
+    /// reviewer who only inserts text strikes nothing.
     static func discoverAuthors(_ pages: [Page], _ balloons: [Balloon]) -> [Author] {
-        var total: [Int: Int] = [:], ruled: [Int: Int] = [:], struck: [Int: Int] = [:]
+        var total: [Int: Int] = [:], ruled: [Int: Int] = [:], struck: [Int: Int] = [:], under: [Int: Int] = [:]
         for p in pages {
             for v in p.lines {
                 for c in v.chars where !c.blank && !c.synthetic && chroma(c.color) > 0.25 {
                 total[c.color, default: 0] += 1
                 if (c.st && c.stc.map { near($0, c.color) } == true) || (c.ul && c.ulc.map { near($0, c.color) } == true) { ruled[c.color, default: 0] += 1 }
                 if c.st && c.stc.map({ near($0, c.color) }) == true { struck[c.color, default: 0] += 1 }
+                if c.ul && c.ulc.map({ near($0, c.color) }) == true { under[c.color, default: 0] += 1 }
             } }
         }
         let links: Set<Int> = [0x0563C1, 0x0000FF, 0x954F72]
+        // Hyperlink and followed-hyperlink colours of Office themes (2007 to 2023+), browsers and
+        // Google Docs. Underlined text in one of these is a link, never an insert-only reviewer.
+        let linkLike: Set<Int> = links.union([0x467886, 0x96607D, 0x800080, 0x0000EE, 0x551A8B, 0x1155CC])
+        let labelled = balloons.contains { $0.label != nil }
         var colors = total.keys.filter { k in
             let r = ruled[k] ?? 0
             guard r >= 3, Double(r) / Double(total[k]!) >= 0.6 else { return false }
             if links.contains(where: { near($0, k, 6) }) && (struck[k] ?? 0) == 0 { return false }
             // An underlined colour alone could be links (any link colour, not only Word's), and a
-            // margin rule next to it could be a page border: only struck text proves a reviewer.
-            return (struck[k] ?? 0) > 0
+            // margin rule next to it could be a page border: struck text proves a reviewer.
+            if (struck[k] ?? 0) > 0 { return true }
+            // Insert-only reviewer: only after a comment label confirmed the printout.
+            return labelled && (under[k] ?? 0) >= 3 && !linkLike.contains(where: { near($0, k, 6) })
         }
         // First appearance order keeps "Reviewer 1, 2" stable.
         var order: [Int] = []

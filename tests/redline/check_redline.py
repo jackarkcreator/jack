@@ -3,11 +3,15 @@
 
   check_redline.py markup   out.docx   # word-markup-synthetic.pdf -> a real redline
   check_redline.py negative out.docx   # grey-sidebar-negative.pdf -> the ordinary output
+  check_redline.py insert-only out.docx   # word-markup-insert-only.pdf -> insertions by PE
 
 word-markup-synthetic.pdf was printed by Word for Mac with "All Markup" from a made-up
 document: three reviewers, tracked insertions and deletions, a comment with a reply, a
 comment wholly on deleted text, a comment across a page break, a link, black struck text,
 a yellow highlight, a shaded table, an inserted and a deleted paragraph, three sections.
+
+word-markup-insert-only.pdf was printed the same way from a made-up one-page document with a
+single reviewer (PE) who only inserts text (nothing struck), two comments and a link.
 """
 import re
 import sys
@@ -35,6 +39,19 @@ COMMENTS = [
     ("AS", "Include Saturdays?", False, "on weekdays"),
     ("BR", "Confirm the hours with the building manager.", False, "eight and five"),
     ("CM", "This clause runs over the page; please shorten it.", False, "The parties will review the schedule"),
+]
+
+INSERT_ONLY_REVISIONS = [
+    ("ins", "PE", "In hot weather they also water in the evening. "),
+    ("ins", "PE", "from the regional seed library "),
+    ("ins", "PE", "Every volunteer signs the rota on the noticeboard so that no bed is missed during the holidays. "),
+    ("ins", "PE", " and covered when heavy rain is expected"),
+    ("ins", "PE", "Children may help with planting when an adult is present. "),
+    ("ins", "PE", " and any changes are posted online"),
+] + [("ins", "PE", "mostly ")] * 4
+INSERT_ONLY_COMMENTS = [
+    ("PE", "Added so the rota is not forgotten.", False, "Every volunteer signs the rota"),
+    ("PE", "Who collects the branches?", False, "Fallen branches are cleared after storms."),
 ]
 
 
@@ -71,10 +88,11 @@ def main():
         if doc.getElementsByTagName("w:ins") or doc.getElementsByTagName("w:del") or "word/comments.xml" in z.namelist():
             fails.append("the ordinary path must not write tracked changes or comments")
     else:
+        want_revs, want_comments = (INSERT_ONLY_REVISIONS, INSERT_ONLY_COMMENTS) if mode == "insert-only" else (REVISIONS, COMMENTS)
         spans = []
         for rev, kind, v in seq:
             if kind == "t" and rev:
-                if spans and spans[-1][:2] == rev and not spans[-1][3]:
+                if spans and tuple(spans[-1][:2]) == rev and not spans[-1][3]:
                     spans[-1][2] += v
                 else:
                     spans.append([rev[0], rev[1], v, False])
@@ -82,8 +100,8 @@ def main():
                 if spans:
                     spans[-1][3] = True
         got = [(k, a, t) for k, a, t, _ in spans]
-        if got != REVISIONS:
-            fails.append("tracked changes differ:\n  want %r\n  got  %r" % (REVISIONS, got))
+        if got != want_revs:
+            fails.append("tracked changes differ:\n  want %r\n  got  %r" % (want_revs, got))
         if doc.getElementsByTagName("w:ins") and any(e.getAttribute("w:date") for e in doc.getElementsByTagName("w:ins")):
             fails.append("a tracked change carries a date (a printout has none)")
         anchor, open_, order = {}, set(), []
@@ -104,9 +122,9 @@ def main():
             text = " ".join("".join(t.firstChild.data for t in p.getElementsByTagName("w:t") if t.firstChild) for p in ps).strip()
             info[c.getAttribute("w:id")] = (c.getAttribute("w:initials"), text, bool(parent.get(ps[-1].getAttribute("w14:paraId"))))
         got_c = [info[i] + (re.sub(r"\s+", " ", anchor[i]).strip(),) for i in order]
-        if len(got_c) != len(COMMENTS):
-            fails.append("comments: want %d, got %d" % (len(COMMENTS), len(got_c)))
-        for want, have in zip(COMMENTS, got_c):
+        if len(got_c) != len(want_comments):
+            fails.append("comments: want %d, got %d" % (len(want_comments), len(got_c)))
+        for want, have in zip(want_comments, got_c):
             if want[:3] != have[:3] or not have[3].startswith(want[3]):
                 fails.append("comment differs:\n  want %r\n  got  %r" % (want, have[:3] + (have[3][:60],)))
     print("FAIL\n" + "\n".join(fails) if fails else "PASS %s %s" % (mode, path))

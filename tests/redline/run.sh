@@ -17,9 +17,12 @@ run() {   # pdf mode
   JACK_WORD_SELFTEST="$docx" JACK_WORD_SELFTEST_PDF="$pdf" "$APP/Contents/MacOS/Jack" > "$OUT/log.txt" 2>&1
   if [ ! -f "$docx" ]; then echo "FAIL $1: no document"; cat "$OUT/log.txt"; rc=1; return; fi
   python3 "$DIR/check_redline.py" "$2" "$docx" || rc=1
-  if [ "$2" = markup ] && ! grep -q "Rebuilt from a Word review printout" "$OUT/log.txt"; then echo "FAIL $1: not rebuilt"; cat "$OUT/log.txt"; rc=1; fi
+  if [ "$2" != negative ] && ! grep -q "Rebuilt from a Word review printout" "$OUT/log.txt"; then echo "FAIL $1: not rebuilt"; cat "$OUT/log.txt"; rc=1; fi
 }
 run word-markup-synthetic.pdf markup
+# One reviewer who only inserts (underlined, nothing struck) plus comments: the comment labels
+# prove the printout, so the underlined colour is a reviewer and its text comes out as w:ins.
+run word-markup-insert-only.pdf insert-only
 run grey-sidebar-negative.pdf negative
 # A grey sidebar, a border line left of the text and an underlined coloured link: not a review
 # printout (it once came out as a fake tracked change and a "Markup" comment).
